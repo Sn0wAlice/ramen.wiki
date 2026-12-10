@@ -60,6 +60,10 @@ html! { <a href={link}>"site"</a> }      // <a href="#">site</a>
 Literal URLs you type in the template (`href="..."`) are trusted and not
 checked.
 
+The one way to pass a `data:` URL is `DataImage`: base64 PNG, JPEG, GIF or
+WebP only, which a browser displays and never runs. SVG is refused, since an
+SVG image can carry scripts. See [Templates](Templates#images-as-data-urls).
+
 ## CSP nonce
 
 A Content Security Policy tells the browser which scripts may run. ramen uses a
@@ -155,22 +159,49 @@ The default policy:
 
 ```
 default-src 'self';
-script-src 'self' 'nonce-{nonce}';
+script-src 'self' 'nonce-{nonce}' 'strict-dynamic';
 style-src 'self' 'nonce-{nonce}';
 object-src 'none';
 base-uri 'self';
 form-action 'self';
-frame-ancestors 'none'
+frame-ancestors 'none';
+require-trusted-types-for 'script'
 ```
 
 | Directive | Meaning |
 | --- | --- |
 | `default-src 'self'` | Images, fonts, fetches: your origin only. |
-| `script-src`, `style-src` | Your origin, plus inline tags carrying the nonce. |
+| `script-src` | Only `<script>` tags carrying the nonce, and the scripts they load. `'strict-dynamic'` makes current browsers ignore `'self'`, so a script file someone manages to put on your origin (an upload, a JSONP route) still cannot run; older browsers fall back to `'self'`. ramen puts the nonce on every `<script>` it renders, `src` included. |
+| `style-src` | Your origin, plus inline `<style>` tags carrying the nonce. |
 | `object-src 'none'` | No plugins. |
 | `base-uri 'self'` | An injected `<base>` cannot redirect your relative URLs. |
 | `form-action 'self'` | Forms post only to your origin. |
 | `frame-ancestors 'none'` | Nobody can put your pages in a frame (clickjacking). |
+| `require-trusted-types-for 'script'` | [Trusted Types](https://developer.mozilla.org/docs/Web/API/Trusted_Types_API): your JavaScript cannot pass a plain string to `innerHTML`, `insertAdjacentHTML`, `eval` and the other DOM sinks; the browser throws instead (DOM XSS). Use `textContent`, or define a policy. Supported by Chromium-based browsers; others ignore it. |
+
+Two things the stricter policy refuses that a looser one would accept: a script
+tag written in a static `.html` file or through `Raw(...)` without the nonce,
+and JavaScript that builds HTML from strings. To allow them, remove
+`'strict-dynamic'` or `require-trusted-types-for 'script'` from `csp`.
+
+### Violation reports
+
+Set `report_to` to a URL and browsers send a report there each time the policy
+blocks something, which shows both attacks and the policy breaking your own
+pages:
+
+```rust
+let security = Security {
+    report_to: Some("https://reports.example.com/csp".into()),
+    ..Default::default()
+};
+```
+
+The middleware adds `report-to csp; report-uri <url>` to the policy (Firefox
+only knows `report-uri`) and the `Reporting-Endpoints` header. ramen does not
+collect the reports: point it at a report collector service, or at a route of
+your own. That route receives cross-origin `POST`s from browsers, so mount it
+outside the middleware's scope, or the CSRF check may refuse them.
 
 ## Configuration
 
@@ -194,7 +225,28 @@ App::new()
 | `csrf` | `bool` | The cross-origin request check. |
 | `allowed_origins` | `Vec<String>` | Origins whose cross-origin requests are accepted, as `"https://host:port"`. Empty by default. |
 | `markdown` | `bool` | Serve the [Markdown rendering](Markdown) to clients that ask for `text/markdown`. On by default. |
+| `report_to` | `Option<String>` | Where browsers send [CSP violation reports](#violation-reports). `None` by default. |
 | `headers` | `Vec<(HeaderName, HeaderValue)>` | The other headers. Add, change or remove entries. |
+
+## How it is tested
+
+Each guarantee above has a test that fails if it breaks. CI runs them on every
+push and pull request.
+
+| Test | What it checks |
+| --- | --- |
+| `compile_fail` doctests (`src/lib.rs`) | Each refused construction stays refused. |
+| Property tests (`src/props.rs`) | Tens of thousands of hostile values: escaping, the URL allowlist against a browser's reading of the scheme, Markdown escaping, the nonce. |
+| Differential tests (`tests/differential.rs`) | The rendered HTML is read back by a WHATWG tokenizer (html5gum): a value never adds a tag or an attribute, and no runnable link survives. |
+| Middleware tests (`src/actix.rs`) | The CSRF decision table and the headers, error pages included. |
+| Fuzzing (`fuzz/`) | Two cargo-fuzz targets, `html` and `markdown`, run 10 minutes each every night from versioned seeds. |
+
+To fuzz locally (nightly Rust and `cargo install cargo-fuzz`):
+
+```sh
+cd fuzz
+cargo +nightly fuzz run html seeds/html
+```
 
 ## What ramen does not do
 
@@ -204,8 +256,6 @@ Being clear about limits is part of a security feature.
   accept rich text from users, sanitise it first with a dedicated library.
 - **Inline `style="..."` attributes are blocked by the default CSP.** Use
   classes, or relax `style-src` knowingly.
-- **`data:` URLs are refused in dynamic attributes**, including harmless
-  images. There is no per-attribute exception yet.
 - **CSS and JavaScript contexts have no escaping**, which is why values are not
   allowed there at all.
 - **Authentication, sessions, rate limiting and input validation** are outside
